@@ -1,0 +1,7 @@
+__pycache__/
+.ipynb_checkpoints/
+.venv/
+venv/
+.DS_Store
+# large raster (download it with src/02_download_worldpop.py)
+data/raw/worldpop/*.tif

@@ -1,0 +1,16 @@
+pandas
+numpy
+scipy
+scikit-learn
+matplotlib
+seaborn
+plotly
+geopandas
+shapely
+pyproj
+rasterio
+requests
+tqdm
+joblib
+jupyter
+nbformat

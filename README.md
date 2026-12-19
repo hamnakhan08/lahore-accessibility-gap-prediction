@@ -1,0 +1,49 @@
+# Predicting Public-Facility Accessibility-Gap Risk in Lahore
+CS4135 Data Science Technologies · Semester Project (Deliverables 1 & 2 · Deliverable 3 = Streamlit app, to follow)
+
+Lahore is divided into 500 m grid cells. For each cell we combine **OpenStreetMap** (buildings, roads, land use, facilities) and **WorldPop** (population) and classify the **accessibility-gap risk** as **Low / Moderate / High**.
+
+**Group:** M. Hamza (F2023266678) · Hamna Khan (F2023266659) · Hafiz M. Ahmad Madni (F2023266677)
+
+## Repository layout
+```
+src/                         scraping + dataset building (run in order)
+  config.py                  bbox, grid size, URLs, shared settings
+  01_scrape_osm.py           Overpass API -> data/raw/osm/*.json.gz   (raw scraped data)
+  02_download_worldpop.py    WorldPop raster -> data/raw/worldpop/
+  03_build_grid_dataset.py   OSM + WorldPop -> data/raw/grid_raw.csv  (1 row = 1 cell)
+notebooks/
+  01_data_cleaning.ipynb     cleaning + feature engineering + target -> data/clean/
+  02_eda.ipynb               EDA, outliers (IQR / Z-score), Matplotlib/Seaborn + Plotly
+  03_model_training_tuning.ipynb   feature selection, 4 models, tuning, evaluation (Deliverable 2)
+data/raw/  data/clean/       raw and clean datasets
+models/                      final_model.joblib + model_info.json
+reports/                     tuning_comparison.csv/.md, cleaning_log.csv, figures/
+```
+
+## How to run
+```bash
+git clone https://github.com/hamnakhan08/lahore-accessibility-gap-prediction.git
+cd lahore-accessibility-gap-prediction
+python -m venv .venv && source .venv/bin/activate        # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+python src/01_scrape_osm.py            # ~30-90 min, resumable (polite request rate)
+python src/02_download_worldpop.py     # large raster download
+python src/03_build_grid_dataset.py    # -> data/raw/grid_raw.csv
+
+jupyter notebook                        # run notebooks 01 -> 02 -> 03 in order
+```
+
+## Data sources and licences
+* **OpenStreetMap** via Overpass API — © OpenStreetMap contributors, ODbL. Requests are tiled, rate-limited and retried with back-off.
+* **WorldPop** population counts (Pakistan, 2020, 100 m) — CC BY 4.0, cite WorldPop (www.worldpop.org).
+No personal data is collected.
+
+## Method in brief
+* **Target:** weighted distance-to-nearest school / clinic / hospital / park (relative to reference distances) × population percentile → cut at 50th and 80th percentile into Low / Moderate / High.
+* **No leakage:** facility distances/counts and the score are excluded from the model inputs; spatially blocked (4 km) train/test split and CV.
+* **Models:** Logistic Regression, KNN, SVM, Random Forest — tuned with Grid/Randomized search; metric = macro-F1 (+ High-class recall).
+
+## Limitations
+OSM may be incomplete; WorldPop is modelled; the target is our own proximity-based definition, not official ground truth; no quality/capacity/travel-time information.
