@@ -1,0 +1,52 @@
+{
+  "features": [
+    "pop_total",
+    "pop_density_km2",
+    "building_count",
+    "building_density_km2",
+    "built_up_prop",
+    "avg_building_size_m2",
+    "median_building_size_m2",
+    "small_building_share",
+    "large_building_share",
+    "pop_per_building",
+    "nbr_pop_mean",
+    "nbr_building_count_mean",
+    "nbr_built_up_prop"
+  ],
+  "target_source_cols_excluded": [
+    "fac_count_school",
+    "dist_school_m",
+    "fac_count_hospital",
+    "dist_hospital_m",
+    "fac_count_clinic",
+    "dist_clinic_m",
+    "fac_count_park",
+    "dist_park_m",
+    "deficit_school",
+    "deficit_clinic",
+    "deficit_hospital",
+    "deficit_park",
+    "deficit_index",
+    "pop_percentile",
+    "gap_score"
+  ],
+  "target": "risk_class",
+  "cell_size_m": 500,
+  "cutoffs": {
+    "q50": 0.17754262744283072,
+    "q80": 0.31176120997415563
+  },
+  "reference_distance_m": {
+    "school": 1000,
+    "clinic": 1500,
+    "hospital": 5000,
+    "park": 1000
+  },
+  "weights": {
+    "school": 0.3,
+    "clinic": 0.25,
+    "hospital": 0.25,
+    "park": 0.2
+  }
+}
