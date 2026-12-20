@@ -1,178 +1,165 @@
-"""Step 3 - Combine raw OSM JSON + WorldPop raster into one raw table (1 row = 1 grid cell of 500 m).
+"""Step 3 - Combine the scraped OSM files (buildings + facilities) with the WorldPop raster.
+1 row = 1 grid cell. Output: data/raw/grid_raw.csv  (still un-cleaned)
 
-Output: data/raw/grid_raw.csv  (still un-cleaned: may contain NaNs, nodata, odd values)
-Run:    python src/03_build_grid_dataset.py
+This version uses ONLY the layers that were actually collected: buildings, facilities, population
+(roads and land use could not be collected because the Overpass servers were overloaded).
+Run:  python src/03_build_grid_dataset.py
 """
 import glob, gzip, json
-from collections import Counter
+from pathlib import Path
 import numpy as np, pandas as pd, geopandas as gpd
-from shapely.geometry import Polygon, LineString, Point, box
+from shapely.geometry import Polygon, box
 from scipy.spatial import cKDTree
 import rasterio
 from rasterio.windows import from_bounds
 from pyproj import Transformer
-from config import *
 
-to_utm = Transformer.from_crs(WGS84, UTM_CRS, always_xy=True)
+# ---------------- settings (edit here) ----------------
+STUDY_BBOX = (31.30, 74.10, 31.68, 74.55)    # south, west, north, east: whole scraped area (all 16 building tiles must exist)
+CELL_SIZE_M = 500                            # grid resolution. If you get < 2,500 records, try 400 or 300
+SMALL_BLD_M2, LARGE_BLD_M2 = 50, 200         # thresholds for small / large buildings
+SCRAPE_BBOX, SCRAPE_TILES = (31.30, 74.10, 31.68, 74.55), 4   # the box + tiling used by the scraper (names t<row><col>)
+UTM, WGS = "EPSG:32643", "EPSG:4326"
+# -------------------------------------------------------
+ROOT = Path(__file__).resolve().parents[1]
+OSM_DIR, RAW_DIR = ROOT / "data" / "raw" / "osm", ROOT / "data" / "raw"
+to_utm = Transformer.from_crs(WGS, UTM, always_xy=True)
 
 
 def read_elements(layer):
     seen, out = set(), []
-    for fn in sorted(glob.glob(str(OSM_DIR / f"{layer}_*.json.gz"))):
+    files = sorted(glob.glob(str(OSM_DIR / f"{layer}_*.json.gz")))
+    for fn in files:
         with gzip.open(fn, "rt", encoding="utf-8") as f:
             for el in json.load(f).get("elements", []):
-                key = (el["type"], el["id"])
-                if key not in seen:          # ways crossing tile borders appear twice
-                    seen.add(key)
-                    out.append(el)
-    print(f"{layer}: {len(out)} unique elements")
+                key = (el.get("type"), el.get("id"))
+                if key not in seen:
+                    seen.add(key); out.append(el)
+    print(f"{layer}: {len(files)} files, {len(out)} unique elements")
     return out
 
 
-def utm_coords(geometry):
-    lon = [p["lon"] for p in geometry]; lat = [p["lat"] for p in geometry]
-    x, y = to_utm.transform(lon, lat)
-    return list(zip(x, y))
+def missing_building_tiles():
+    """Tiles (row, col) of the scraper's grid that cover the study area but have no buildings file."""
+    s, w, n, e = SCRAPE_BBOX; dl, dn = (n - s) / SCRAPE_TILES, (e - w) / SCRAPE_TILES
+    missing = set()
+    for i in range(SCRAPE_TILES):
+        for j in range(SCRAPE_TILES):
+            lat0, lat1, lon0, lon1 = s + i * dl, s + (i + 1) * dl, w + j * dn, w + (j + 1) * dn
+            overlaps = lat0 < STUDY_BBOX[2] and lat1 > STUDY_BBOX[0] and lon0 < STUDY_BBOX[3] and lon1 > STUDY_BBOX[1]
+            if overlaps and not (OSM_DIR / f"buildings_t{i}{j}.json.gz").exists():
+                missing.add((i, j))
+    return missing
 
 
-def make_grid():
-    s, w, n, e = BBOX
-    x0, y0 = to_utm.transform(w, s); x1, y1 = to_utm.transform(e, n)
-    xs = np.arange(x0, x1, CELL_SIZE_M); ys = np.arange(y0, y1, CELL_SIZE_M)
-    recs = [(f"r{r}_c{c}", r, c, x, y) for r, y in enumerate(ys) for c, x in enumerate(xs)]
-    df = pd.DataFrame(recs, columns=["cell_id", "row", "col", "minx", "miny"])
-    df["geometry"] = [box(x, y, x + CELL_SIZE_M, y + CELL_SIZE_M) for x, y in zip(df.minx, df.miny)]
-    g = gpd.GeoDataFrame(df, geometry="geometry", crs=UTM_CRS)
-    cen = g.geometry.centroid
-    lon, lat = Transformer.from_crs(UTM_CRS, WGS84, always_xy=True).transform(cen.x.values, cen.y.values)
-    g["lon"], g["lat"] = lon, lat
-    g["cen_x"], g["cen_y"] = cen.x.values, cen.y.values
-    print("grid cells:", len(g))
-    return g
-
-
-def cell_index(x, y, grid_minx, grid_miny, ncols):
-    c = np.floor((x - grid_minx) / CELL_SIZE_M).astype(int)
-    r = np.floor((y - grid_miny) / CELL_SIZE_M).astype(int)
-    return r, c
+def to_xy(el):
+    """Return (x, y, area_m2) in UTM metres for a building element, whatever format the scraper saved."""
+    g = el.get("geometry")
+    if g and len(g) >= 4:
+        lon = [p["lon"] for p in g]; lat = [p["lat"] for p in g]
+        x, y = to_utm.transform(lon, lat)
+        poly = Polygon(zip(x, y))
+        if poly.is_valid and poly.area > 0:
+            return poly.centroid.x, poly.centroid.y, poly.area
+        return None
+    if "bounds" in el:
+        b = el["bounds"]
+        x0, y0 = to_utm.transform(b["minlon"], b["minlat"]); x1, y1 = to_utm.transform(b["maxlon"], b["maxlat"])
+        return (x0 + x1) / 2, (y0 + y1) / 2, abs((x1 - x0) * (y1 - y0))
+    c = el.get("center") or ({"lat": el["lat"], "lon": el["lon"]} if "lat" in el else None)
+    if c:
+        x, y = to_utm.transform(c["lon"], c["lat"]); return x, y, np.nan      # count only, no area
+    return None
 
 
 def main():
-    grid = make_grid()
-    gminx, gminy = grid.minx.min(), grid.miny.min()
-    nrows, ncols = grid.row.max() + 1, grid.col.max() + 1
-    key = grid.row.values * ncols + grid.col.values           # cell key = row*ncols+col
-    pos = pd.Series(np.arange(len(grid)), index=key)
+    s, w, n, e = STUDY_BBOX
+    x0, y0 = to_utm.transform(w, s); x1, y1 = to_utm.transform(e, n)
+    xs, ys = np.arange(x0, x1, CELL_SIZE_M), np.arange(y0, y1, CELL_SIZE_M)
+    ncols = len(xs)
+    grid = pd.DataFrame([(r, c, x, y) for r, y in enumerate(ys) for c, x in enumerate(xs)], columns=["row", "col", "minx", "miny"])
+    grid["cell_id"] = "r" + grid.row.astype(str) + "_c" + grid.col.astype(str)
+    grid["cen_x"], grid["cen_y"] = grid.minx + CELL_SIZE_M / 2, grid.miny + CELL_SIZE_M / 2
+    grid["lon"], grid["lat"] = Transformer.from_crs(UTM, WGS, always_xy=True).transform(grid.cen_x.values, grid.cen_y.values)
+    grid["cell_size_m"] = CELL_SIZE_M
+    print("grid cells:", len(grid), f"({len(ys)} x {ncols}) of {CELL_SIZE_M} m")
+    # cells that lie in a tile whose building file is missing would look empty -> leave them out
+    miss = missing_building_tiles()
+    if miss:
+        s0, w0, n0, e0 = SCRAPE_BBOX; dl, dn = (n0 - s0) / SCRAPE_TILES, (e0 - w0) / SCRAPE_TILES
+        ti = np.clip(np.floor((grid.lat - s0) / dl).astype(int), 0, SCRAPE_TILES - 1)
+        tj = np.clip(np.floor((grid.lon - w0) / dn).astype(int), 0, SCRAPE_TILES - 1)
+        bad = pd.Series(list(zip(ti, tj)), index=grid.index).isin(miss)
+        print("WARNING: no building file for tiles", sorted(f"t{i}{j}" for i, j in miss),
+              f"-> {int(bad.sum())} cells in these tiles are excluded")
+        grid = grid[~bad].reset_index(drop=True)
+    else:
+        print("building tiles: all tiles covering the study area are present")
+    key = (grid.row * ncols + grid.col).values
+    gx0, gy0 = xs[0], ys[0]
 
-    def add(col, keys, vals, fill=0.0):
-        s = pd.Series(vals, index=keys).groupby(level=0).sum()
-        grid[col] = fill
-        idx = pos.reindex(s.index)
-        ok = idx.notna().values
-        grid.loc[grid.index[idx[ok].astype(int).values], col] = s.values[ok]
+    def keys_of(x, y):
+        c = np.floor((x - gx0) / CELL_SIZE_M).astype(int); r = np.floor((y - gy0) / CELL_SIZE_M).astype(int)
+        ok = (r >= 0) & (c >= 0) & (r < len(ys)) & (c < ncols)
+        return r * ncols + c, ok
 
-    # ---------- buildings (counted by centroid) ----------
-    cents, areas = [], []
-    for el in read_elements("buildings"):
-        g = el.get("geometry", [])
-        if len(g) >= 4:
-            poly = Polygon(utm_coords(g))
-            if poly.is_valid and poly.area > 0:
-                cents.append((poly.centroid.x, poly.centroid.y)); areas.append(poly.area)
-    cents = np.array(cents)
-    r, c = cell_index(cents[:, 0], cents[:, 1], gminx, gminy, ncols)
-    ok = (r >= 0) & (c >= 0) & (r < nrows) & (c < ncols)
-    keys = r[ok] * ncols + c[ok]
-    add("building_count", keys, np.ones(ok.sum()))
-    add("building_area_m2", keys, np.array(areas)[ok])
-
-    # ---------- roads (length per cell, junctions) ----------
-    lines, deg = [], Counter()
-    for el in read_elements("roads"):
-        g = el.get("geometry", [])
-        if len(g) >= 2:
-            lines.append(LineString(utm_coords(g)))
-            pts = [(round(p["lon"], 7), round(p["lat"], 7)) for p in g]
-            for i, p in enumerate(pts):
-                deg[p] += 1 if i in (0, len(pts) - 1) else 2   # incident segments at the node
-    roads = gpd.GeoDataFrame(geometry=lines, crs=UTM_CRS)
-    clipped = gpd.overlay(roads, grid[["cell_id", "geometry"]], how="intersection", keep_geom_type=True)
-    ln = clipped.groupby("cell_id").geometry.apply(lambda s: s.length.sum())
-    grid["road_length_m"] = grid.cell_id.map(ln).fillna(0.0)
-    for name, cond in (("intersection_count", lambda d: d >= 3), ("dead_end_count", lambda d: d == 1)):
-        pts = np.array([p for p, d in deg.items() if cond(d)])
-        if len(pts):
-            x, y = to_utm.transform(pts[:, 0], pts[:, 1])
-            r, c = cell_index(np.array(x), np.array(y), gminx, gminy, ncols)
-            ok = (r >= 0) & (c >= 0) & (r < nrows) & (c < ncols)
-            add(name, r[ok] * ncols + c[ok], np.ones(ok.sum()))
-        else:
-            grid[name] = 0.0
-
-    # ---------- land use (area per group inside each cell) ----------
-    rows = []
-    for el in read_elements("landuse"):
-        g = el.get("geometry", []); grp = LANDUSE_GROUPS.get(el.get("tags", {}).get("landuse"), "other")
-        if len(g) >= 4:
-            poly = Polygon(utm_coords(g))
-            if poly.is_valid:
-                rows.append((grp, poly))
-    lu = gpd.GeoDataFrame({"grp": [a for a, _ in rows]}, geometry=[b for _, b in rows], crs=UTM_CRS)
-    lu_clip = gpd.overlay(lu, grid[["cell_id", "geometry"]], how="intersection", keep_geom_type=True)
-    lu_clip["area"] = lu_clip.geometry.area
-    piv = lu_clip.pivot_table(index="cell_id", columns="grp", values="area", aggfunc="sum")
-    for grp in ["residential", "commercial", "industrial", "agri", "greenery", "other"]:
-        grid[f"landuse_{grp}_m2"] = grid.cell_id.map(piv[grp]).fillna(0.0) if grp in piv else 0.0
+    # ---------- buildings ----------
+    rows = [t for t in (to_xy(el) for el in read_elements("buildings")) if t]
+    b = np.array(rows, dtype="float64")
+    k, ok = keys_of(b[:, 0], b[:, 1])
+    bd = pd.DataFrame({"key": k[ok], "area": b[ok, 2]})
+    g = bd.groupby("key")
+    stats = pd.DataFrame({
+        "building_count": g.size(),
+        "building_area_m2": g.area.sum(min_count=1),
+        "bld_area_median_m2": g.area.median(),
+        "bld_small_count": g.area.apply(lambda a: int((a < SMALL_BLD_M2).sum())),
+        "bld_large_count": g.area.apply(lambda a: int((a >= LARGE_BLD_M2).sum())),
+        "n_area_known": g.area.count()})
+    grid = grid.merge(stats, left_on=pd.Series(key, index=grid.index), right_index=True, how="left")
+    print(f"buildings placed in cells: {int(ok.sum())} (area known for {int(bd.area.notna().sum())})")
 
     # ---------- facilities (used ONLY to build the target) ----------
     fac = {"school": [], "hospital": [], "clinic": [], "park": []}
     for el in read_elements("facilities"):
         t = el.get("tags", {})
-        lat = el.get("lat") or el.get("center", {}).get("lat"); lon = el.get("lon") or el.get("center", {}).get("lon")
+        lat = el.get("lat") if el.get("lat") is not None else (el.get("center") or {}).get("lat")
+        lon = el.get("lon") if el.get("lon") is not None else (el.get("center") or {}).get("lon")
         if lat is None:
             continue
-        kind = (("school" if t.get("amenity") == "school" else None)
-                or ("hospital" if t.get("amenity") == "hospital" else None)
-                or ("clinic" if (t.get("amenity") in ("clinic", "doctors") or t.get("healthcare") == "clinic") else None)
-                or ("park" if t.get("leisure") in ("park", "garden") else None))
+        a, h, l = t.get("amenity"), t.get("healthcare"), t.get("leisure")
+        kind = ("school" if a == "school" else "hospital" if a == "hospital"
+                else "clinic" if (a in ("clinic", "doctors") or h == "clinic") else "park" if l in ("park", "garden") else None)
         if kind:
             fac[kind].append(to_utm.transform(lon, lat))
     for kind, pts in fac.items():
-        pts = np.array(pts)
-        print(f"facilities {kind}: {len(pts)}")
+        pts = np.array(pts); print(f"facilities {kind}: {len(pts)}")
         if len(pts) == 0:
-            grid[f"fac_count_{kind}"], grid[f"dist_{kind}_m"] = 0, np.nan
-            continue
-        r, c = cell_index(pts[:, 0], pts[:, 1], gminx, gminy, ncols)
-        ok = (r >= 0) & (c >= 0) & (r < nrows) & (c < ncols)
-        add(f"fac_count_{kind}", r[ok] * ncols + c[ok], np.ones(ok.sum()))
-        d, _ = cKDTree(pts).query(grid[["cen_x", "cen_y"]].values)
-        grid[f"dist_{kind}_m"] = d
+            grid[f"fac_count_{kind}"], grid[f"dist_{kind}_m"] = 0, np.nan; continue
+        kk, ok = keys_of(pts[:, 0], pts[:, 1])
+        cnt = pd.Series(1, index=kk[ok]).groupby(level=0).sum()
+        grid[f"fac_count_{kind}"] = pd.Series(key, index=grid.index).map(cnt).fillna(0).astype(int)
+        grid[f"dist_{kind}_m"] = cKDTree(pts).query(grid[["cen_x", "cen_y"]].values)[0]
 
-    # ---------- WorldPop population (sum of 100 m pixels inside each cell) ----------
-    with rasterio.open(WORLDPOP_FILE) as src:
-        s, w, n, e = BBOX
+    # ---------- WorldPop ----------
+    tif = sorted(glob.glob(str(RAW_DIR / "worldpop" / "*.tif")))
+    if not tif:
+        raise SystemExit("No raster found in data/raw/worldpop/ - run src/02_download_worldpop.py")
+    with rasterio.open(tif[0]) as src:
         win = from_bounds(w, s, e, n, transform=src.transform)
-        arr = src.read(1, window=win).astype("float64")
-        tr = src.window_transform(win)
-        nodata = src.nodata
+        arr = src.read(1, window=win).astype("float64"); tr = src.window_transform(win); nodata = src.nodata
     rr, cc = np.meshgrid(np.arange(arr.shape[0]), np.arange(arr.shape[1]), indexing="ij")
     lon, lat = tr * (cc.ravel() + 0.5, rr.ravel() + 0.5)
     x, y = to_utm.transform(lon, lat)
-    r, c = cell_index(np.array(x), np.array(y), gminx, gminy, ncols)
-    v = arr.ravel()
-    valid = (~np.isnan(v)) & (v != nodata if nodata is not None else True) & (r >= 0) & (c >= 0) & (r < nrows) & (c < ncols)
-    k = r[valid] * ncols + c[valid]
-    pop = pd.Series(v[valid]).groupby(k).sum()
-    cnt = pd.Series(1, index=k).groupby(level=0).sum()
-    grid["pop_total"] = np.nan; grid["pop_pixels"] = 0
-    idx = pos.reindex(pop.index); ok = idx.notna().values
-    grid.loc[grid.index[idx[ok].astype(int).values], "pop_total"] = pop.values[ok]
-    grid.loc[grid.index[idx[ok].astype(int).values], "pop_pixels"] = cnt.reindex(pop.index).values[ok]
+    kk, ok = keys_of(np.array(x), np.array(y)); v = arr.ravel()
+    valid = ok & ~np.isnan(v) & ((v != nodata) if nodata is not None else True) & (v >= 0)
+    pop = pd.Series(v[valid]).groupby(kk[valid]).sum(); cnt = pd.Series(1, index=kk[valid]).groupby(level=0).sum()
+    grid["pop_total"] = pd.Series(key, index=grid.index).map(pop)          # NaN where the raster has no data
+    grid["pop_pixels"] = pd.Series(key, index=grid.index).map(cnt).fillna(0).astype(int)
+    print("raster:", Path(tif[0]).name, "| cells with population estimate:", int(grid.pop_total.notna().sum()))
 
-    out = grid.drop(columns=["geometry", "cen_x", "cen_y"])
-    # keep the grid only where we have any signal at all (drops empty rural/desert cells before cleaning)
-    out = out[(out.building_count > 0) | (out.road_length_m > 0) | (out.pop_total.fillna(0) > 0)]
+    out = grid.drop(columns=["cen_x", "cen_y"])
+    out = out[(out.building_count.fillna(0) > 0) | (out.pop_total.fillna(0) > 0)]
     out.to_csv(RAW_DIR / "grid_raw.csv", index=False)
     print("saved", RAW_DIR / "grid_raw.csv", out.shape)
 
