@@ -1,0 +1,7 @@
+step,action,rows_before,rows_after,reason
+duplicates,drop duplicate cell_id,4642,4642,a cell must be one record
+dtypes,"numeric coercion, cell_id as str",4642,4642,wrong types break maths and models
+inconsistent,negatives->NaN; cap building area at cell area,4642,4642,physically impossible values
+missing,building NaN->0; drop rows without population,4642,4626,absent OSM object = 0; population needed for target
+features,"densities, shares, pop_per_building, 8-neighbour means",4626,4626,"comparable, scale-free measures + spatial context"
+filter,keep pop_total >= 1,4626,4626,remove unpopulated cells
