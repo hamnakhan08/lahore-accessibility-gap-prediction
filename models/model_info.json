@@ -1,0 +1,36 @@
+{
+  "model": "Random Forest",
+  "best_params": {
+    "select__k": 6,
+    "clf__n_estimators": 400,
+    "clf__min_samples_leaf": 3,
+    "clf__max_features": 0.5,
+    "clf__max_depth": 8
+  },
+  "features_used": [
+    "pop_total",
+    "building_count",
+    "small_building_share",
+    "pop_per_building",
+    "nbr_pop_mean",
+    "nbr_building_count_mean"
+  ],
+  "classes": [
+    "Low",
+    "Moderate",
+    "High"
+  ],
+  "scaler": "standard",
+  "log1p": true,
+  "class_weight": "balanced",
+  "cv_f1_macro": 0.6430217354722144,
+  "test_f1_macro": 0.6996728920281257,
+  "test_recall_high": 0.7894736842105263,
+  "test_f1_without_population": 0.47799089424942,
+  "sklearn_version": "1.10.0",
+  "random_state": 42,
+  "cutoffs": {
+    "q50": 0.17754262744283072,
+    "q80": 0.31176120997415563
+  }
+}
