@@ -19,7 +19,7 @@ from config import (
     OVERPASS_URLS,
     USER_AGENT,
     REQUEST_PAUSE_S,
-    ROAD_TYPES,
+   
 )
 
 HEADERS = {"User-Agent": USER_AGENT}
