@@ -3,7 +3,7 @@ CS4135 Data Science Technologies · Semester Project (Deliverables 1 & 2; Delive
 
 Lahore (lat 31.30-31.68, lon 74.10-74.55) is divided into 500 m grid cells. For each cell we combine **OpenStreetMap** (buildings and facilities, collected with the Overpass API) and **WorldPop** (population) and classify the **accessibility-gap risk** as **Low / Moderate / High**.
 
-**Group:** M. Hamza (F2023266678) · Hamna Khan (F2023266659) · Hafiz M. Ahmad Madni (F2023266677)
+**public link:** <https://lahore-accessibility-gap-prediction-9dgnuladsnbiqhd7kh28mk.streamlit.app/>
 
 ## Repository layout
 ```
