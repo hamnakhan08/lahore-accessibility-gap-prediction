@@ -1,4 +1,3 @@
-
 """Shared settings for the Lahore accessibility-gap project."""
 from pathlib import Path
 
@@ -37,25 +36,3 @@ WORLDPOP_URLS = [
 ]
 
 WORLDPOP_FILE = WORLDPOP_DIR / "pak_ppp_2020.tif"
-
-# Road categories
-ROAD_TYPES = (
-    "motorway|trunk|primary|secondary|tertiary|unclassified|"
-    "residential|service|living_street|motorway_link|trunk_link|"
-    "primary_link|secondary_link|tertiary_link"
-)
-
-# Land-use categories
-LANDUSE_GROUPS = {
-    "residential": "residential",
-    "commercial": "commercial",
-    "retail": "commercial",
-    "industrial": "industrial",
-    "farmland": "agri",
-    "farmyard": "agri",
-    "orchard": "agri",
-    "meadow": "greenery",
-    "grass": "greenery",
-    "forest": "greenery",
-    "greenfield": "greenery",
-}
