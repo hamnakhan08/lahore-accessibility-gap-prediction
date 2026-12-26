@@ -11,13 +11,15 @@ import streamlit as st
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backend as bk  # noqa: E402
 
+try:                                   # interactive Leaflet map with click support (optional dependency)
+    import folium
+    from streamlit_folium import st_folium
+    HAS_FOLIUM = True
+except ImportError:
+    HAS_FOLIUM = False
+
 ROOT = bk.ROOT
 COLORS = {"Low": "#4daf4a", "Moderate": "#ff9f1c", "High": "#d62728"}
-LANDMARKS = {   # approximate centres, for convenience only
-    "Liberty Market (Gulberg)": (31.5105, 74.3436), "Gaddafi Stadium": (31.5134, 74.3333),
-    "Johar Town": (31.4697, 74.2728), "DHA Phase 5": (31.4709, 74.4097),
-    "Model Town": (31.4829, 74.3234), "Thokar Niaz Baig": (31.4023, 74.2357), "Shahdara": (31.6203, 74.2954),
-}
 
 st.set_page_config(page_title="Lahore Accessibility Gap Risk", page_icon="🏙️", layout="wide")
 
@@ -114,53 +116,144 @@ with st.sidebar:
 tab_pred, tab_map, tab_find, tab_info = st.tabs(["🔮 Predict", "🗺️ Risk map", "📊 Main findings", "📚 Data & limitations"])
 
 # ---------------------------------------------------------------- tab 1: predict
+def set_pin(lat, lon, name=None, source=""):
+    st.session_state["pin"] = {"lat": float(lat), "lon": float(lon), "name": name, "source": source}
+
+
+def on_pick_result():
+    res = st.session_state.get("search_results") or []
+    i = st.session_state.get("search_choice", 0)
+    if 0 <= i < len(res):
+        set_pin(res[i]["lat"], res[i]["lon"], res[i]["name"], "search")
+
+
+def build_pick_map(pin, cell):
+    centre = [pin["lat"], pin["lon"]] if pin else [31.50, 74.33]
+    m = folium.Map(location=centre, zoom_start=14 if pin else 10, tiles="OpenStreetMap", prefer_canvas=True,
+                   control_scale=True)
+    for cls in bk.CLASSES:                                 # compact GeoJSON points (much smaller than one marker per cell)
+        pts = DF.loc[DF.pred_class == cls, ["lat", "lon"]]
+        fc = {"type": "FeatureCollection", "features": [
+            {"type": "Feature", "properties": {}, "geometry": {"type": "Point", "coordinates": [round(lo, 5), round(la, 5)]}}
+            for la, lo in zip(pts.lat, pts.lon)]}
+        folium.GeoJson(fc, name=f"{cls} risk", marker=folium.CircleMarker(
+            radius=3, weight=0, fill=True, fill_color=COLORS[cls], fill_opacity=0.7)).add_to(m)
+    if cell is not None:                                   # outline of the selected 500 m cell
+        h = 0.5 * 0.0045                                   # half a cell in degrees latitude (~250 m)
+        w = h / np.cos(np.radians(cell["lat"]))
+        folium.Rectangle([[cell["lat"] - h, cell["lon"] - w], [cell["lat"] + h, cell["lon"] + w]],
+                         color="#1f3b73", weight=3, fill=False).add_to(m)
+    if pin:
+        folium.Marker(centre, tooltip="Selected point", icon=folium.Icon(color="darkblue", icon="map-marker", prefix="fa")).add_to(m)
+    return m
+
+
+def show_cell_result(cell, dist, label):
+    res = bk.predict_one(MODEL, {k: float(cell[k]) for k in bk.INPUT_FIELDS})
+    result_box(res)
+    st.markdown(f"**Grid cell {cell['cell_id']}** - {dist * 1000:.0f} m from the selected point")
+    k1, k2 = st.columns(2)
+    k1.metric("Estimated population", f"{cell['pop_total']:,.0f}")
+    k2.metric("Mapped buildings", f"{cell['building_count']:.0f}")
+    k3, k4 = st.columns(2)
+    k3.metric("Reference class", cell["risk_class"], help="Class defined from distances to mapped facilities "
+              "(the label the model was trained to reproduce).")
+    k4.metric("Nearest mapped school", f"{cell['dist_school_m'] / 1000:.1f} km")
+    if cell["held_out"]:
+        st.success("This cell lies in an area that was **held out** while training, so the prediction is a fair test.")
+    else:
+        st.info("This cell lies in the **training** area, so agreement with the reference class is optimistic.")
+    if cell["building_count"] == 0:
+        st.warning("No buildings are mapped in this cell. OpenStreetMap is often incomplete, so the model relies "
+                   "mostly on population here.")
+
+
 with tab_pred:
     mode = st.radio("How do you want to predict?", ["Look up a place in Lahore", "Enter values manually (what-if)"],
                     horizontal=True)
     if mode.startswith("Look up"):
-        c1, c2 = st.columns([1, 2])
-        with c1:
-            choice = st.selectbox("Choose a landmark (approximate) or custom coordinates",
-                                  list(LANDMARKS) + ["Custom coordinates"])
-            if choice == "Custom coordinates":
-                lat = st.number_input("Latitude", value=None, min_value=-90.0, max_value=90.0, format="%.5f",
-                                      placeholder="e.g. 31.5204")
-                lon = st.number_input("Longitude", value=None, min_value=-180.0, max_value=180.0, format="%.5f",
-                                      placeholder="e.g. 74.3587")
+        method = st.radio("Choose the place by", ["📍 Clicking on the map", "🔎 Searching an area name",
+                                                  "⌖ Typing coordinates"], horizontal=True, key="method")
+        if method.startswith("🔎"):
+            with st.form("search_form"):
+                q = st.text_input("Area, neighbourhood or place in Lahore",
+                                  placeholder="e.g. Johar Town, DHA Phase 5, Gulberg, Shahdara, Allama Iqbal Town")
+                searched = st.form_submit_button("Search")
+            if searched:
+                found, notice = bk.search_places(q)
+                st.session_state["search_results"], st.session_state["search_notice"] = found, notice
+                st.session_state["search_choice"] = 0
+                if found:
+                    set_pin(found[0]["lat"], found[0]["lon"], found[0]["name"], "search")
+            if st.session_state.get("search_notice"):
+                st.warning(st.session_state["search_notice"])
+            results = st.session_state.get("search_results") or []
+            if results:
+                st.selectbox("Matching places (pick another if the first is not the one you mean)",
+                             range(len(results)), format_func=lambda i: results[i]["name"], key="search_choice",
+                             on_change=on_pick_result)
+        elif method.startswith("⌖"):
+            with st.form("coord_form"):
+                c_a, c_b = st.columns(2)
+                in_lat = c_a.number_input("Latitude", value=None, format="%.5f", placeholder="e.g. 31.5204")
+                in_lon = c_b.number_input("Longitude", value=None, format="%.5f", placeholder="e.g. 74.3587")
+                located = st.form_submit_button("Locate")
+            if located:
+                if in_lat is None or in_lon is None:
+                    st.error("Please enter both latitude and longitude.")
+                elif not (-90 <= in_lat <= 90 and -180 <= in_lon <= 180):
+                    st.error("These coordinates are not valid (latitude -90..90, longitude -180..180).")
+                else:
+                    set_pin(in_lat, in_lon, None, "coordinates")
+        else:
+            st.caption("Click anywhere on the map below to drop a pin. The nearest grid cell is analysed.")
+
+        pin = st.session_state.get("pin")
+        cell = dist = None
+        if pin:
+            cell, dist = bk.nearest_cell(DF, pin["lat"], pin["lon"])
+        left, right = st.columns([3, 2])
+        with left:
+            if HAS_FOLIUM:
+                fmap = build_pick_map(pin, cell)
+                try:
+                    out = st_folium(fmap, height=520, returned_objects=["last_clicked"], key="pick_map",
+                                    use_container_width=True)
+                except TypeError:
+                    out = st_folium(fmap, height=520, returned_objects=["last_clicked"], key="pick_map")
+                clk = (out or {}).get("last_clicked")
+                if clk:
+                    token = (round(clk["lat"], 6), round(clk["lng"], 6))
+                    if token != st.session_state.get("_seen_click"):          # a NEW click
+                        st.session_state["_seen_click"] = token
+                        set_pin(clk["lat"], clk["lng"], None, "map")
+                        st.rerun()
+                st.caption("Dots = predicted risk of each 500 m cell (green Low, orange Moderate, red High). "
+                           "Map (c) OpenStreetMap contributors.")
             else:
-                lat, lon = LANDMARKS[choice]
-                st.caption(f"Coordinates: {lat:.4f}, {lon:.4f}")
-        cell, dist = bk.nearest_cell(DF, lat, lon)
-        with c1:
-            if lat is None or lon is None:
-                st.info("Enter a latitude and a longitude to look up the nearest grid cell.")
-            elif cell is None and dist is None:
-                st.error("These coordinates are not valid.")
-            elif cell is None:
-                st.error(f"No populated grid cell within 1.5 km (nearest is {dist:.1f} km away). The place may be "
-                         "outside the study area (lat 31.30-31.68, lon 74.10-74.55) or unpopulated.")
-        if cell is not None:
-            res = bk.predict_one(MODEL, {k: float(cell[k]) for k in bk.INPUT_FIELDS})
-            with c1:
-                result_box(res)
-            with c2:
-                full = DF.assign(pred_class=DF.pred_class)
-                plot(map_fig(full, "pred_class", {"pop_total": ":.0f", "building_count": True, "confidence": ":.0%",
-                                                  "lat": False, "lon": False}, highlight=cell.to_dict()))
-            st.subheader(f"Cell {cell['cell_id']}  ({dist * 1000:.0f} m from the chosen point)")
-            k1, k2, k3, k4 = st.columns(4)
-            k1.metric("Estimated population", f"{cell['pop_total']:,.0f}")
-            k2.metric("Mapped buildings", f"{cell['building_count']:.0f}")
-            k3.metric("Reference class", cell["risk_class"], help="Class defined from distances to mapped facilities "
-                      "(the label the model was trained to reproduce).")
-            k4.metric("Distance to nearest school", f"{cell['dist_school_m'] / 1000:.1f} km")
-            if cell["held_out"]:
-                st.success("This cell lies in an area that was **held out** while training: its prediction is a fair test.")
+                st.info("Clicking on the map needs the package `streamlit-folium`; search and coordinates still work.")
+                plot(map_fig(DF, "pred_class", {"pop_total": ":.0f", "lat": False, "lon": False},
+                             highlight=pin if pin else None))
+        with right:
+            if not pin:
+                st.info("Pick a place: click on the map, search an area name, or type coordinates.")
             else:
-                st.info("This cell lies in the **training** area, so agreement with the reference class is optimistic.")
-            if cell["building_count"] == 0:
-                st.warning("No buildings are mapped in this cell. OpenStreetMap is often incomplete, so the model "
-                           "relies mostly on population here.")
+                name = pin["name"]
+                if not name:
+                    name, online = bk.describe_point(pin["lat"], pin["lon"])
+                st.markdown(f"#### 📍 {name}")
+                st.caption(f"Latitude {pin['lat']:.5f}, longitude {pin['lon']:.5f}")
+                if cell is not None:
+                    show_cell_result(cell, dist, name)
+                elif dist is None:
+                    st.error("These coordinates are not valid.")
+                elif not bk.in_study_area(pin["lat"], pin["lon"]):
+                    st.error("This point is outside the study area (lat 31.30-31.68, lon 74.10-74.55). "
+                             "Please choose a place inside Lahore.")
+                else:
+                    st.warning(f"No populated grid cell within 1.5 km of this point (nearest is {dist:.1f} km away). "
+                               "Cells with fewer than one estimated person were removed, so the model cannot "
+                               "make a prediction here. Try a nearby built-up place.")
     else:
         st.write("Enter the characteristics of a (real or imaginary) cell. The app derives *people per building* itself.")
         with st.form("manual"):
